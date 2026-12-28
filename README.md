@@ -13,7 +13,7 @@ so analysts can choose which hubs to invest in.
 - **A transparent score:** the *How scoring works* page shows every formula, threshold and weight, with a
   worked example for any hub.
 
-**Live demo:** [https://weather-risk.duckdns.org](https://weather-risk.duckdns.org)
+**Live demo:** [Open the guest chat](https://weather-risk.duckdns.org/chat)
 
 **Docs:** [Architecture](docs/ARCHITECTURE.md) (components, repo structure, storage) ·
 [Design decisions](docs/DECISIONS.md) (why each choice was made) ·
@@ -197,6 +197,20 @@ docker compose up -d --build
 
 Then open `http://<server>:8501`. Change the published ports with `UI_PORT` / `API_PORT`, for example
 `UI_PORT=80 docker compose up -d`.
+
+### Share preview for the public chat
+
+The hosted demo includes [deploy/chat-preview.conf](deploy/chat-preview.conf) inside its
+HTTPS nginx server block. It adds Open Graph tags to the initial HTML for `/chat` before
+Streamlit loads. It requires nginx's HTTP substitution module and Streamlit on port 8501.
+For a different host, update the public URLs in the snippet.
+
+Install the PNG under `/var/www/weather-risk/social/` and the snippet under
+`/etc/nginx/snippets/weather-risk-chat-preview.conf`. Include that file once in the
+HTTPS server block, run `nginx -t`, then reload nginx. When replacing the PNG, update
+the filename with the first eight characters of its SHA-256 digest in both locations in
+the snippet. Run `WEATHER_PREVIEW_LIVE=1 uv run pytest -q tests/test_chat_preview.py`
+to compare the public HTML and image with the checked-in files.
 
 ## Ask from the terminal
 
