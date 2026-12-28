@@ -80,12 +80,37 @@ score breakdown). The Analytics page charts the same numbers.
 |---|---|---|
 | Admin | `admin@example.co.il` / `12345678` (created on first start) | Everything, plus *Check now* on the Alerts page |
 | Analyst | *Sign up* with an `@example.co.il` email (password ≥ 8 characters) | Chat, Analytics, their own alerts |
+| Guest (opt-in) | *Try it as a guest* or the UI's `/chat` link | Temporary text chat, Analytics and How scoring works |
 
 - Passwords are stored as salted scrypt hashes.
 - Each user sees only their own conversations.
 - Sign-up cannot create an admin.
 - **Before you expose the app to others,** set `DEMO_ADMIN_PASSWORD` in `.env`; changing it and restarting
   rotates the password.
+
+### Guest preview
+
+Set `GUEST_MODE=true` on the backend and restart. The default is off. With
+`python scripts/run.py`, try the button at [Home](http://localhost:8501/) or
+open [Chat](http://localhost:8501/chat) directly. The direct link starts a session
+without spending a question. Exit guest mode to return to sign-in.
+
+- Guest tokens expire in one hour. Recent follow-up context (up to three questions and
+  query plans) lives in memory on a single API worker until expiry. A refresh starts a
+  new session. Guest messages never enter the conversation database. Suggested questions,
+  typed prompts and follow-ups all use the same LLM planner, Python calculations, grounded
+  explanations and provider fallback as signed-in chats.
+  Use one API worker or sticky routing for follow-ups.
+- The server blocks guest access to saved chats, transcription, alerts, webhooks and admin tasks.
+- `GUEST_DAILY_PER_VISITOR` (10) and `GUEST_DAILY_TOTAL` (100) count submitted chat requests,
+  including failed model calls. SQLite stores pseudonymous usage counts by UTC day.
+  Limits reset at midnight UTC. Visitors sharing an IP may share a quota.
+- `scripts/run.py` generates a private relay key. For Compose or separate services, set
+  the same random `GUEST_UI_SECRET` on the UI and API, separate from the JWT secret.
+  Without it the API counts the UI server as one visitor. Behind a proxy, check that
+  Streamlit sees the client address. The global cap applies regardless of the address.
+- For a public deployment, set a private demo admin password or disable that account
+  on a fresh database. Guest limits do not apply to signed-in accounts.
 
 ## Alerts and voice
 

@@ -15,6 +15,10 @@ def token() -> str | None:
 
 def request(method: str, path: str, **kwargs) -> httpx.Response | None:
     headers = {"Authorization": f"Bearer {token()}"} if token() else {}
+    if path == "/auth/guest" and os.environ.get("GUEST_UI_SECRET"):
+        # The backend otherwise sees the same Streamlit host for every visitor.
+        headers["X-Guest-UI"] = os.environ["GUEST_UI_SECRET"]
+        headers["X-Guest-Ip"] = st.context.ip_address or "127.0.0.1"
     try:
         response = httpx.request(method, f"{API_URL}{path}", headers=headers, timeout=TIMEOUT, **kwargs)
     except httpx.HTTPError as exc:
@@ -23,6 +27,7 @@ def request(method: str, path: str, **kwargs) -> httpx.Response | None:
         return None
     if response.status_code == 401 and token():
         st.session_state.clear()
+        st.session_state.session_expired = True
         st.rerun()
     return response
 

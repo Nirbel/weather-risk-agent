@@ -8,6 +8,7 @@ If either process exits, the other is stopped too, so you never end up with half
 
 import argparse
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -60,6 +61,8 @@ def main() -> int:
         return 1
     api_url = f"http://127.0.0.1:{args.api_port}"
     env = os.environ | {"API_URL": os.environ.get("API_URL", api_url), "PYTHONUNBUFFERED": "1"}
+    # Only this launcher's UI can forward a browser address to the local guest quota.
+    env.setdefault("GUEST_UI_SECRET", secrets.token_urlsafe(32))
     common = {"cwd": ROOT, "env": env, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True}
 
     api = subprocess.Popen([sys.executable, "-m", "uvicorn", "weather_risk.api.main:app",

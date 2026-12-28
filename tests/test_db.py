@@ -21,6 +21,27 @@ def row(day: int, snow: float | None = 0.0) -> DailyRow:
     return DailyRow(date(2025, 1, day), snow, 1.0, 5.0, -3.0, 20.0)
 
 
+async def test_guest_budget_across_workers_restarts_and_days(tmp_path):
+    url = f"sqlite+aiosqlite:///{tmp_path}/quota.db"
+    first, second = Database(url), Database(url)
+    today = date(2026, 12, 31)
+    await first.create_all()
+    try:
+        results = await asyncio.gather(*(worker.take_guest_question("a", today, 2, 3)
+                                         for worker in (first, second, first, second)))
+        assert results.count(None) == 2
+        assert await first.take_guest_question("b", today, 2, 3) == 0
+    finally:
+        await first.dispose()
+        await second.dispose()
+    restarted = Database(url)
+    try:
+        assert await restarted.take_guest_question("c", today, 2, 3) is None
+        assert await restarted.take_guest_question("a", today + timedelta(days=1), 2, 3) == 1
+    finally:
+        await restarted.dispose()
+
+
 async def test_daily_rows_upsert_and_range_query(db):
     await db.upsert_daily("denver", [row(1, 1.0), row(2), row(3, None)])
     await db.upsert_daily("denver", [row(2, 7.5)])  # re-fetch replaces, never duplicates

@@ -18,6 +18,7 @@ import time
 import unicodedata
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 
@@ -41,6 +42,32 @@ INVALID_LOGIN = "Invalid email or password."
 class User(BaseModel):
     email: str
     role: Role
+
+
+class Guest(BaseModel):
+    session_id: str
+    visitor: str
+    expires: int
+
+
+def guest_token(request: Request) -> str:
+    """Issue a limited session without creating an account. Trust forwarded IPs only from our UI."""
+    settings = request.app.state.settings
+    if not settings.guest_mode:
+        raise HTTPException(404, "Guest mode is disabled.")
+    address = request.client.host if request.client else "unknown"
+    secret = settings.guest_ui_secret
+    if secret and hmac.compare_digest(secret.encode(), request.headers.get("X-Guest-UI", "").encode()):
+        forwarded = request.headers.get("X-Guest-Ip")
+        if forwarded:
+            try:
+                address = str(ip_address(forwarded))
+            except ValueError:
+                raise HTTPException(400, "Invalid guest address.") from None
+    visitor = hmac.digest(settings.jwt_secret.encode(), f"guest:{address}".encode(), "sha256").hex()
+    now = datetime.now(UTC)
+    return jwt.encode({"sub": secrets.token_urlsafe(24), "role": "guest", "visitor": visitor,
+                       "iat": now, "exp": now + timedelta(hours=1)}, settings.jwt_secret, algorithm="HS256")
 
 
 # -- email ---------------------------------------------------------------------------
@@ -173,7 +200,8 @@ async def ensure_demo_admin(db: Database, settings: Settings) -> None:
         await db.set_password(email, hash_password(settings.demo_admin_password))
 
 
-async def current_user(request: Request, creds: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> User:
+async def current_visitor(request: Request,
+                          creds: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> User | Guest:
     if creds is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing bearer token — log in first.")
     settings: Settings = request.app.state.settings
@@ -181,10 +209,22 @@ async def current_user(request: Request, creds: HTTPAuthorizationCredentials | N
         claims = jwt.decode(creds.credentials, settings.jwt_secret, algorithms=["HS256"])
     except jwt.PyJWTError as exc:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, f"Invalid token: {exc}") from exc
+    if claims.get("role") == "guest":
+        if not settings.guest_mode:
+            raise HTTPException(401, "Guest mode is disabled.")
+        return Guest(session_id=claims["sub"], visitor=claims["visitor"], expires=claims["exp"])
     account = await request.app.state.db.get_account(claims.get("sub", ""))
     if account is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "This account no longer exists.")
     return User(email=account["email"], role=account["role"])  # role from the database, not the token
+
+
+async def current_user(request: Request, creds: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> User:
+    """Default to accounts only. Guest-capable routes opt in with current_visitor."""
+    principal = await current_visitor(request, creds)
+    if isinstance(principal, Guest):
+        raise HTTPException(403, "Sign in to use this feature.")
+    return principal
 
 
 def require_admin(user: User = Depends(current_user)) -> User:
