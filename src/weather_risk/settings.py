@@ -4,6 +4,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,6 +37,12 @@ class Settings(BaseSettings):
     jwt_secret: str | None = None  # empty or < 32 bytes → a generated secret, saved in jwt_secret_file
     jwt_secret_file: Path | None = ROOT / "data" / ".jwt_secret"  # None → a new secret per start (log in again)
     token_ttl_hours: int = 12
+
+    # Public preview. Counts are shared across sessions and API workers via SQLite.
+    guest_mode: bool = False
+    guest_daily_per_visitor: int = Field(default=10, ge=0)
+    guest_daily_total: int = Field(default=100, ge=0)
+    guest_ui_secret: str | None = Field(default=None, repr=False)
 
     # Score-change alerts: each user sets their own webhook URL, on/off and threshold in the UI
     scheduler_enabled: bool = True

@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import respx
@@ -10,9 +11,11 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from conftest import SYNTHETIC_SCORES, FakeAnalyzer, FakeCompletion
+from eval.run import build_plan, load_cases
 from weather_risk.api.auth import User, issue_token
 from weather_risk.api.main import create_app
 from weather_risk.db import Database
+from weather_risk.examples import SUGGESTIONS
 from weather_risk.settings import Settings
 
 HOOK = "https://hooks.example.com/weather"
@@ -163,7 +166,114 @@ def test_demo_admin_password_follows_the_setting(tmp_path):
 
 # -- auth: tokens and protected routes -------------------------------------------------
 
-PUBLIC = {"/auth/login", "/auth/signup", "/health", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+PUBLIC = {"/auth/login", "/auth/signup", "/auth/guest", "/health", "/openapi.json", "/docs",
+          "/docs/oauth2-redirect", "/redoc"}
+
+
+GUEST_SETTINGS = SETTINGS.model_copy(update={"guest_mode": True, "guest_ui_secret": "trusted-ui"})
+
+
+def guest(client, address="192.0.2.8"):
+    response = client.post("/auth/guest", headers={"X-Guest-Ip": address, "X-Guest-UI": "trusted-ui"})
+    assert response.status_code == 200
+    assert response.json()["role"] == "guest"
+    return bearer(response.json()["token"])
+
+
+def test_guest_is_opt_in_and_can_be_disabled(make_client):
+    with make_client(settings=GUEST_SETTINGS.model_copy()) as client:
+        assert client.get("/health").json()["guest_mode"]
+        headers = guest(client)
+        client.app.state.settings.guest_mode = False
+        assert client.post("/auth/guest").status_code == 404
+        assert client.get("/hubs", headers=headers).status_code == 401
+    with make_client() as client:
+        assert not client.get("/health").json()["guest_mode"]
+        assert client.post("/auth/guest").status_code == 404
+
+
+def test_guest_permissions_are_explicit(make_client):
+    analyzer = FakeAnalyzer()
+    analyzer.yearly_indicators = AsyncMock(return_value={})
+    with make_client(settings=GUEST_SETTINGS, analyzer=analyzer) as client:
+        headers = guest(client)
+        allowed = {"/hubs", "/scoring/config", "/analytics/exposure", "/analytics/yearly", "/analytics/hubs/{hub_id}"}
+        for route in client.app.routes:
+            if not isinstance(route, APIRoute) or route.path in PUBLIC:
+                continue
+            path = route.path.replace("{conversation_id}", "x").replace("{hub_id}", "dallas")
+            for method in route.methods:
+                if (method, path) == ("POST", "/chat"):
+                    continue
+                expected = 200 if method == "GET" and route.path in allowed else 403
+                assert client.request(method, path, headers=headers).status_code == expected, path
+
+
+def test_guest_chat_is_temporary_and_private(make_client):
+    with make_client(PLAN, EXPLANATION, PLAN, EXPLANATION, PLAN, EXPLANATION, settings=GUEST_SETTINGS) as client:
+        first, second = guest(client), guest(client)
+        question = "Rank Midwest hubs for winter"
+        reply = client.post("/chat", json={"message": question}, headers=first)
+        assert reply.status_code == 200
+        body = {"message": "Why?", "conversation_id": reply.json()["conversation_id"]}
+        assert body["conversation_id"]
+        assert client.post("/chat", json=body, headers=second).status_code == 404
+        assert client.post("/chat", json=body, headers=first).status_code == 200
+        assert question in str(client.app.state.agent.completion.calls[2]["messages"])
+        assert client.post("/chat", json={"message": "New chat"}, headers=second).status_code == 200
+        assert question not in str(client.app.state.agent.completion.calls[4]["messages"])
+        assert client.get("/conversations", headers=auth(client)).json() == []
+
+
+@pytest.mark.parametrize("question", SUGGESTIONS.values())
+def test_suggestions_make_identical_model_calls_for_guests_and_accounts(make_client, question):
+    turn = next(c["turns"][0] for c in load_cases() if c["turns"][0]["question"] == question)
+    plan = build_plan(turn["expect_plan"]).model_dump_json()
+    explanation = json.dumps({"summary": "Here are the results.", "reasoning": ["See the breakdown."],
+                              "suggested_follow_ups": ["What drives the result?"]})
+    with make_client(plan, explanation, plan, explanation, settings=GUEST_SETTINGS) as client:
+        body = {"message": question}
+        account_reply = client.post("/chat", json=body, headers=auth(client))
+        guest_reply = client.post("/chat", json=body, headers=guest(client))
+        assert account_reply.status_code == guest_reply.status_code == 200
+        calls = client.app.state.agent.completion.calls
+        assert len(calls) == 4
+        assert calls[:2] == calls[2:]  # same planner and explainer inputs, models and schemas
+        assert calls[2]["messages"][-1]["content"] == question
+        assert guest_reply.json()["meta"]["explanation_source"] == "llm"
+        assert guest_reply.json()["suggested_follow_ups"] == account_reply.json()["suggested_follow_ups"]
+        assert guest_reply.headers["X-Guest-Remaining"] == "9"
+
+
+def test_guest_limits_survive_new_sessions_and_do_not_affect_accounts(make_client):
+    settings = GUEST_SETTINGS.model_copy(update={"guest_daily_per_visitor": 1, "guest_daily_total": 2})
+    with make_client(PLAN, EXPLANATION, PLAN, EXPLANATION, PLAN, EXPLANATION, settings=settings) as client:
+        def send(headers):
+            return client.post("/chat", json={"message": "Rank the Midwest"}, headers=headers)
+
+        assert send(guest(client)).headers["X-Guest-Remaining"] == "0"
+        blocked = send(guest(client))
+        assert blocked.status_code == 429 and int(blocked.headers["Retry-After"]) > 0
+        assert send(guest(client, "192.0.2.9")).status_code == 200
+        assert send(guest(client, "192.0.2.10")).status_code == 429
+        assert send(auth(client)).status_code == 200
+
+
+def test_only_trusted_ui_can_pass_a_guest_address(make_client):
+    settings = GUEST_SETTINGS.model_copy(update={"guest_daily_per_visitor": 1})
+    with make_client(PLAN, EXPLANATION, settings=settings) as client:
+        for ip, status in [("192.0.2.3", 200), ("192.0.2.4", 429)]:
+            response = client.post("/auth/guest", headers={"X-Guest-Ip": ip, "X-Guest-UI": "wrong"})
+            result = client.post("/chat", headers=bearer(response.json()["token"]), json={"message": "Rank"})
+            assert result.status_code == status
+
+
+def test_guest_errors_do_not_expose_provider_details(make_client):
+    with make_client(Exception("private provider info"), Exception("private provider info"),
+                     settings=GUEST_SETTINGS) as client:
+        response = client.post("/chat", headers=guest(client), json={"message": "Rank"})
+        assert response.status_code == 503
+        assert "private provider info" not in response.text
 
 
 def test_every_business_endpoint_needs_a_token(make_client):

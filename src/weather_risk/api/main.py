@@ -8,7 +8,7 @@ import contextlib
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,8 +17,10 @@ from weather_risk.agent.schemas import AgentAnswer, QueryPlan
 from weather_risk.agent.service import Agent, ConversationAccessError
 from weather_risk.alerts import AlertService, run_on_schedule
 from weather_risk.analysis import build_analyzer
-from weather_risk.api.auth import (MAX_PASSWORD, User, current_user, ensure_demo_admin, generated_jwt_secret, login,
-                                   require_admin, require_admin_or_trigger_secret, signup, signup_domain)
+from weather_risk.api.auth import (MAX_PASSWORD, Guest, User, current_user, current_visitor, ensure_demo_admin,
+                                   generated_jwt_secret, guest_token, login, require_admin,
+                                   require_admin_or_trigger_secret, signup, signup_domain)
+from weather_risk.api.guest import GuestChats
 from weather_risk.config import load_hubs, load_scoring_config, validate_config
 from weather_risk.db import Database
 from weather_risk.scoring.exposure import overall_score
@@ -91,6 +93,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None, 
         app.state.analyzer = analyzer or build_analyzer(
             app.state.db, client, calls_per_minute=app.state.settings.open_meteo_calls_per_minute)
         app.state.agent = Agent(app.state.db, app.state.analyzer, app.state.settings, completion=completion)
+        app.state.guests = GuestChats(app.state.agent)
         app.state.alerts = AlertService(app.state.db, app.state.analyzer, app.state.settings, client,
                                         **({"resolve": resolve} if resolve else {}))
         scheduler = None
@@ -111,6 +114,11 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None, 
                   description="Ranks, compares and explains the weather-disruption exposure of US logistics hubs.")
 
     # -- auth --------------------------------------------------------------------------
+    @app.post("/auth/guest", tags=["auth"])
+    async def auth_guest(request: Request):
+        """Start a guest session for public weather data, with no account or saved chats."""
+        return {"token": guest_token(request), "role": "guest"}
+
     @app.post("/auth/login", response_model=LoginResponse, tags=["auth"])
     async def auth_login(body: LoginRequest, request: Request):
         user, token = await login(request.app.state.db, body.email, body.password, request.app.state.settings)
@@ -127,17 +135,25 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None, 
         422: {"model": AgentAnswer, "description": "The query plan was still invalid after one retry (intent=error)"},
         503: {"model": AgentAnswer, "description": "Every LLM provider is unavailable (intent=error); see Retry-After"},
     })
-    async def chat(body: ChatRequest, request: Request, user: User = Depends(current_user)):
-        """Ask a question. Failures still return an AgentAnswer (stored in the conversation), with 422 or 503."""
+    async def chat(body: ChatRequest, request: Request, response: Response,
+                   user: User | Guest = Depends(current_visitor)):
+        """Ask a question. Only signed-in accounts persist questions and answers."""
+        headers = {}
         try:
-            answer = await request.app.state.agent.ask(body.message, body.conversation_id, user.email)
+            if isinstance(user, Guest):
+                answer, remaining = await request.app.state.guests.ask(user, body.message, body.conversation_id)
+                headers["X-Guest-Remaining"] = str(remaining)
+                response.headers.update(headers)
+            else:
+                answer = await request.app.state.agent.ask(body.message, body.conversation_id, user.email)
         except ConversationAccessError as exc:
             raise HTTPException(404, "Conversation not found") from exc
         if answer.intent != "error":
             return answer
         unavailable = answer.meta.get("error_kind") == "llm_unavailable"
-        return JSONResponse(answer.model_dump(mode="json"), status_code=503 if unavailable else 422,
-                            headers={"Retry-After": "60"} if unavailable else None)
+        if unavailable:
+            headers["Retry-After"] = "60"
+        return JSONResponse(answer.model_dump(mode="json"), status_code=503 if unavailable else 422, headers=headers)
 
     @app.post("/transcribe", tags=["agent"])
     async def transcribe(audio: UploadFile, request: Request, user: User = Depends(current_user)):
@@ -173,11 +189,11 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None, 
 
     # -- data & analytics (same deterministic code as chat) -----------------------------
     @app.get("/hubs", tags=["data"])
-    def hubs(user: User = Depends(current_user)):
+    def hubs(user: User | Guest = Depends(current_visitor)):
         return [h.model_dump() for h in load_hubs()]
 
     @app.get("/scoring/config", tags=["data"])
-    def scoring_config(user: User = Depends(current_user)):
+    def scoring_config(user: User | Guest = Depends(current_visitor)):
         """Thresholds, anchors and weights from config/scoring.yaml — what the 'How scoring works' page shows."""
         cfg = load_scoring_config()
         return cfg.model_dump(mode="json") | {
@@ -186,7 +202,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None, 
         }
 
     @app.get("/analytics/exposure", tags=["analytics"])
-    async def analytics_exposure(request: Request, user: User = Depends(current_user)):
+    async def analytics_exposure(request: Request, user: User | Guest = Depends(current_visitor)):
         """Exposure per hub and hazard family, with lens scores — the numbers chat cites."""
         cfg = load_scoring_config()
         result = await request.app.state.analyzer.exposure()
@@ -209,12 +225,12 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None, 
                 "nri_version": result.nri_version, "hubs": rows}
 
     @app.get("/analytics/yearly", tags=["analytics"])
-    async def analytics_yearly(request: Request, user: User = Depends(current_user)):
+    async def analytics_yearly(request: Request, user: User | Guest = Depends(current_visitor)):
         """Per-year counts of every observed indicator (historical exposure metrics)."""
         return await request.app.state.analyzer.yearly_indicators()
 
     @app.get("/analytics/hubs/{hub_id}", response_model=AgentAnswer, tags=["analytics"])
-    async def analytics_hub(hub_id: str, request: Request, user: User = Depends(current_user)):
+    async def analytics_hub(hub_id: str, request: Request, user: User | Guest = Depends(current_visitor)):
         """Deterministic score breakdown for one hub — the same answer chat gives, without an LLM."""
         if hub_id not in {h.id for h in load_hubs()}:
             raise HTTPException(404, f"Unknown hub {hub_id!r}")
@@ -280,6 +296,8 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None, 
             "exposure_window": {"start": start.isoformat(), "end": end.isoformat()},
             "hubs": len(load_hubs()),
             "signup_domain": signup_domain(st.settings),
+            "guest_mode": st.settings.guest_mode,
+            "guest_daily_limit": st.settings.guest_daily_per_visitor if st.settings.guest_mode else 0,
             "sources": await st.db.source_statuses(),
         }
 

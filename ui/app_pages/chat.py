@@ -7,15 +7,10 @@ import pandas as pd
 import streamlit as st
 
 import api_client
+from weather_risk.examples import SUGGESTIONS
 
 LEVEL = {"low": ("green", ":material/check_circle:"), "medium": ("orange", ":material/info:"),
          "high": ("red", ":material/error:")}
-SUGGESTIONS = {
-    ":material/ac_unit: Midwest winter exposure": "Which hubs in the Midwest are most exposed to winter disruption?",
-    ":material/flood: Miami vs Houston": "Compare Miami and Houston in terms of hurricane and flood exposure.",
-    ":material/weather_snowy: Denver snow days": "What percentage of days in Denver last year had snowfall?",
-    ":material/thunderstorm: Why Dallas?": "Why is the Dallas hub's weather disruption risk high?",
-}
 
 
 RTL = re.compile(r"[\u0590-\u05FF\u0600-\u06FF]")  # Hebrew and Arabic letters
@@ -62,6 +57,14 @@ def bullets(items: list[str], rtl: bool, title: str | None = None) -> None:
 
 def start_new_chat() -> None:
     st.session_state.messages, st.session_state.conversation_id = [], None
+    st.session_state.pop("pending_prompt", None)
+
+
+def pick_question(key: str) -> None:
+    # Only enqueue on an actual click. A selected pill stays selected across reruns.
+    choice = st.session_state.get(key)
+    if choice:
+        st.session_state.pending_prompt = SUGGESTIONS.get(choice, choice)
 
 
 def open_conversation(conversation_id: str) -> None:
@@ -116,11 +119,8 @@ def render_answer(answer: dict, key: str, latest: bool) -> None:
             st.markdown(t["details"])
             st.json(answer["breakdown"], expanded=False)
     if latest and answer["suggested_follow_ups"]:
-        choice = st.pills("Follow up", answer["suggested_follow_ups"], key=f"follow-{key}",
-                          label_visibility="collapsed")
-        if choice:
-            st.session_state.pending_prompt = choice
-            st.rerun()
+        st.pills("Follow up", answer["suggested_follow_ups"], key=f"follow-{key}",
+                 label_visibility="collapsed", on_change=pick_question, args=(f"follow-{key}",))
 
 
 def ask(prompt: str) -> None:
@@ -133,11 +133,16 @@ def ask(prompt: str) -> None:
                 "message": prompt, "conversation_id": st.session_state.conversation_id})
             body = response.json() if response is not None and "json" in response.headers.get("content-type", "") \
                 else {}
+            if guest and response is not None and "X-Guest-Remaining" in response.headers:
+                st.session_state.remaining = int(response.headers["X-Guest-Remaining"])
             if response is None or "intent" not in body:  # transport error, not an AgentAnswer
                 status.update(label="Request failed", state="error")
-                detail = response.text[:300] if response is not None else "API unreachable"
+                detail = body.get("detail") or "Could not reach the agent. Please try again."
+                if guest and response is not None and response.status_code == 404:
+                    st.session_state.conversation_id = None
+                    detail = "This temporary chat expired. Ask a new question to continue."
                 st.session_state.messages.append({"role": "error", "content": detail})
-                return
+                st.rerun()
             answer = body  # 200, or 422/503 with an error answer that is stored in the conversation too
             failed = response.status_code != 200
             status.update(label="Could not answer" if failed else
@@ -148,20 +153,28 @@ def ask(prompt: str) -> None:
     st.rerun()
 
 
-# -- sidebar: conversation history only ----------------------------------------------
-with st.sidebar:
-    st.button("New chat", icon=":material/add:", on_click=start_new_chat, width="stretch")
-    st.caption("Previous conversations")
-    response = api_client.request("GET", "/conversations")
-    conversations = response.json() if response is not None and response.status_code == 200 else []
-    for conv in conversations:
-        current = conv["id"] == st.session_state.conversation_id
-        st.button(conv["title"], key=f"conv-{conv['id']}", on_click=open_conversation, args=(conv["id"],),
-                  icon=":material/chat_bubble:" if current else ":material/chat_bubble_outline:",
-                  type="secondary" if current else "tertiary", width="stretch",
-                  help=f"{conv['turns']} turn(s) · {conv['updated_at'][:16].replace('T', ' ')}")
-    if not conversations:
-        st.caption("No conversations yet.")
+# -- only account holders have saved conversations ------------------------------------
+guest = st.session_state.role == "guest"
+if guest:
+    if st.session_state.messages:
+        st.button("New chat", icon=":material/add:", on_click=start_new_chat)
+    else:
+        st.title("Weather risk agent", anchor=False)
+        st.caption("Ask in English or Hebrew. This chat is temporary and won’t appear in saved conversations.")
+else:
+    with st.sidebar:
+        st.button("New chat", icon=":material/add:", on_click=start_new_chat, width="stretch")
+        st.caption("Previous conversations")
+        response = api_client.request("GET", "/conversations")
+        conversations = response.json() if response is not None and response.status_code == 200 else []
+        for conv in conversations:
+            current = conv["id"] == st.session_state.conversation_id
+            st.button(conv["title"], key=f"conv-{conv['id']}", on_click=open_conversation, args=(conv["id"],),
+                      icon=":material/chat_bubble:" if current else ":material/chat_bubble_outline:",
+                      type="secondary" if current else "tertiary", width="stretch",
+                      help=f"{conv['turns']} turn(s) · {conv['updated_at'][:16].replace('T', ' ')}")
+        if not conversations:
+            st.caption("No conversations yet.")
 
 # -- conversation ---------------------------------------------------------------------
 last_assistant = max((i for i, m in enumerate(st.session_state.messages) if m["role"] == "assistant"), default=-1)
@@ -175,15 +188,13 @@ for i, message in enumerate(st.session_state.messages):
             render_answer(message["answer"], key=str(i), latest=i == last_assistant)
 
 if not st.session_state.messages:
-    st.markdown("##### Ask about the long-term weather exposure of your hubs")
-    picked = st.pills("Try asking", list(SUGGESTIONS), label_visibility="collapsed")
-    if picked:
-        st.session_state.pending_prompt = SUGGESTIONS[picked]
-        st.rerun()
+    st.markdown("##### Explore weather risk across 10 U.S. logistics hubs")
+    st.pills("Try asking", list(SUGGESTIONS), key="suggestion", label_visibility="collapsed",
+             on_change=pick_question, args=("suggestion",))
 
-voice = bool((api_client.get("/health") or {}).get("voice"))
+voice = not guest and bool((api_client.get("/health") or {}).get("voice"))
 submitted = st.chat_input("Ask about hub weather exposure…", accept_audio=voice, submit_mode="disable",
-                          key="chat_input")
+                          max_chars=2000, key="chat_input")
 prompt = st.session_state.pop("pending_prompt", None)
 if submitted is not None:
     if voice and getattr(submitted, "audio", None) is not None:

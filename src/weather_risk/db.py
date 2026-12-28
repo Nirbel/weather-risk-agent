@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import (JSON, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, event, func, or_,
+from sqlalchemy import (JSON, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, delete, event, func, or_,
                         select, update)
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import make_url
@@ -87,6 +87,14 @@ class SourceStatus(Base):
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(Text)
     last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class GuestUsage(Base):
+    """Only the day's pseudonymous counters, never guest messages or addresses."""
+    __tablename__ = "guest_usage"
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    visitor: Mapped[str] = mapped_column(String, primary_key=True)
+    questions: Mapped[int] = mapped_column(Integer)
 
 
 class Conversation(Base):
@@ -207,6 +215,22 @@ class Database:
                 update(Lease).where(Lease.name == name, or_(Lease.expires_at <= now, Lease.holder == holder))
                 .values(holder=holder, expires_at=now + timedelta(seconds=ttl_s)))
             return result.rowcount == 1
+
+    async def take_guest_question(self, visitor: str, day: date, per_visitor: int, total: int) -> int | None:
+        """Reserve before inference. Return remaining questions, or None if either limit is reached."""
+        async with self._tx() as s:
+            # Write first to serialize the entire check across workers on the same SQLite file.
+            await s.execute(delete(GuestUsage).where(GuestUsage.day < day))
+            used = await s.scalar(select(func.sum(GuestUsage.questions)).where(GuestUsage.day == day)) or 0
+            entry = await s.get(GuestUsage, (day, visitor))
+            count = entry.questions if entry else 0
+            if count >= per_visitor or used >= total:
+                return None
+            if entry:
+                entry.questions += 1
+            else:
+                s.add(GuestUsage(day=day, visitor=visitor, questions=1))
+            return min(per_visitor - count, total - used) - 1
 
     # -- accounts --------------------------------------------------------------------
     async def get_account(self, email: str) -> dict | None:

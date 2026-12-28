@@ -46,6 +46,12 @@ class Agent:
         started = time.perf_counter()
         conversation_id = await self._conversation(conversation_id, user_email, message)
         history = await self.db.recent_turns(conversation_id, HISTORY_TURNS)
+        answer = await self.respond(message, history, conversation_id, started)
+        await self.db.add_turn(conversation_id, message, answer.query_plan, answer.model_dump(mode="json"))
+        return answer
+
+    async def respond(self, message: str, history: list[dict], conversation_id: str, started: float) -> AgentAnswer:
+        """Compute a turn without reading or writing conversation storage."""
         try:
             plan, planner_meta = await plan_question(
                 message, history, settings=self.settings, today=self.analyzer.today,
@@ -60,13 +66,10 @@ class Agent:
             answer = error_answer(reason, conversation_id, {"planner": _meta(exc.meta),
                                                             "latency_ms": int((time.perf_counter() - started) * 1000)},
                                   kind="llm_unavailable" if unavailable else "invalid_plan", lang=lang)
-            await self.db.add_turn(conversation_id, message, None, answer.model_dump(mode="json"))
             return answer
         previous = history[-1]["user_text"] if history else None
-        answer = await self.answer_plan(plan, message, use_llm=True, conversation_id=conversation_id,
-                                        planner_meta=planner_meta, started=started, previous_question=previous)
-        await self.db.add_turn(conversation_id, message, plan.model_dump(mode="json"), answer.model_dump(mode="json"))
-        return answer
+        return await self.answer_plan(plan, message, use_llm=True, conversation_id=conversation_id,
+                                      planner_meta=planner_meta, started=started, previous_question=previous)
 
     async def answer_plan(self, plan: QueryPlan, question: str, *, use_llm: bool, conversation_id: str | None = None,
                           planner_meta: CallMeta | None = None, started: float | None = None,

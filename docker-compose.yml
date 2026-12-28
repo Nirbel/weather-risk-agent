@@ -6,7 +6,7 @@
 #   UI   http://<server>:8501   (frontend)
 #   API  http://<server>:8000/docs  (backend)
 #
-# Only the backend reads .env (API keys, auth, alerts). The frontend gets just API_URL and
+# Only the backend reads .env (API keys, auth, alerts). The frontend gets API_URL and a guest relay key and
 # talks to the backend over the compose network. Cached data lives in the `app-data` volume.
 name: weather-risk-agent
 
@@ -37,6 +37,7 @@ services:
               "--server.headless", "true", "--browser.gatherUsageStats", "false"]
     environment:
       API_URL: http://backend:8000
+      GUEST_UI_SECRET: ${GUEST_UI_SECRET:-}
     ports:
       - "${UI_PORT:-8501}:8501"
     depends_on:
